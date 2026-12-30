@@ -26,6 +26,24 @@ export default function ForgotPasswordPage() {
     }
   };
 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  
   return (
     <AuthLayout>
       <div className="bf-eyebrow mb-2">Account recovery</div>

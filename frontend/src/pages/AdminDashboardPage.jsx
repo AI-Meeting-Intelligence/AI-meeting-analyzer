@@ -59,6 +59,11 @@ export default function AdminDashboardPage() {
   const stats = overview?.stats || {};
   const services = overview?.services || {};
 
+
+
+
+
+  
   return (
     <div className="d-flex flex-column gap-4">
       <div>
@@ -67,7 +72,6 @@ export default function AdminDashboardPage() {
         <p className="bf-page-subtitle">Monitor workspace usage, manage user permissions, and check service integrations.</p>
       </div>
 
-      {/* KPI Row */}
       <div className="row g-3">
         {[
           { label: 'Total users', val: stats.totalUsers || 0, sub: `${stats.activeUsers || 0} active` },

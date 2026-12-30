@@ -6,6 +6,7 @@ import { useToast } from '../context/ToastContext';
 import { MeetingStatusBadge } from '../components/common/StatusBadge';
 import EmptyState from '../components/common/EmptyState';
 import { formatDate, formatDuration } from '../utils/formatters';
+import AdminDashboardPage from './AdminDashboardPage';
 
 export default function MeetingHistoryPage() {
   const toast = useToast();
