@@ -1,3 +1,4 @@
+const mongoose = require('mongoose');
 const Meeting = require('../models/Meeting');
 const Recording = require('../models/Recording');
 const Transcript = require('../models/Transcript');
@@ -13,8 +14,17 @@ const {
   escapeRegex,
   sanitizeText,
   normalizeEmailList,
+  MEETING_ROLES,
+  getDocId,
+  getMeetingAdminId,
+  normalizeMeetingParticipantRole,
+  getMeetingRoleLabel,
+  getEffectiveMeetingRole,
+  getMeetingPermissions,
+  groupMeetingParticipants,
   userCanAccessMeeting,
   userCanManageMeeting,
+  userIsMeetingAdmin,
   generateMeetingCode,
   computeParticipantCount,
   safeUnlink,
@@ -57,13 +67,14 @@ async function resolveParticipants(rawParticipants, organizerUser = null) {
     if (userId) seenIds.add(userId);
     if (email) seenEmails.add(email);
 
-    const safeRole = p.role === 'viewer' ? 'viewer' : 'participant';
+    const safeRole = normalizeMeetingParticipantRole(p.role);
 
     resolved.push({
       user: matchedUser ? matchedUser._id : null,
       email,
       name,
       role: safeRole,
+      assignedBy: orgId && mongoose.Types.ObjectId.isValid(orgId) ? orgId : null,
       inviteStatus: matchedUser ? 'added' : 'pending_email',
       addedAt: new Date(),
     });
@@ -78,9 +89,10 @@ const listMeetings = asyncHandler(async (req, res) => {
 
   const filter = { isArchived: false };
 
-  // Access control scoping
+  // Access control scoping based on meeting membership (admin, organizer, or participant)
   if (req.user.role !== 'admin') {
     filter.$or = [
+      { admin: req.user._id },
       { organizer: req.user._id },
       { 'participants.user': req.user._id },
       { 'participants.email': req.user.email.toLowerCase() },
@@ -111,6 +123,7 @@ const listMeetings = asyncHandler(async (req, res) => {
     const userIds = matchedUsers.map((u) => u._id);
     const pClause = {
       $or: [
+        { admin: { $in: userIds } },
         { organizer: { $in: userIds } },
         { 'participants.user': { $in: userIds } },
         { 'participants.email': pRegex },
@@ -147,6 +160,7 @@ const listMeetings = asyncHandler(async (req, res) => {
 
   const [meetings, total] = await Promise.all([
     Meeting.find(filter)
+      .populate('admin', 'displayName email role avatarUrl')
       .populate('organizer', 'displayName email role avatarUrl')
       .populate('participants.user', 'displayName email role avatarUrl')
       .populate('summary', 'shortSummary sentiment.overallLabel keywords decisions')
@@ -168,8 +182,11 @@ const listMeetings = asyncHandler(async (req, res) => {
 
   const enriched = meetings.map((m) => {
     const tc = taskMap.get(String(m._id)) || { total: 0, done: 0 };
+    const myRole = getEffectiveMeetingRole(req.user, m);
     return {
       ...m,
+      myRole,
+      myRoleLabel: getMeetingRoleLabel(myRole),
       actionItemCount: tc.total,
       completedActionItemCount: tc.done,
       participantCount: computeParticipantCount(m),
@@ -207,6 +224,7 @@ const createMeeting = asyncHandler(async (req, res) => {
         description: sanitizeText(description || '', 2500),
         scheduledAt: scheduledAt ? new Date(scheduledAt) : new Date(),
         durationSeconds: Math.max(0, Number(durationSeconds) || 0),
+        admin: req.user._id,
         organizer: req.user._id,
         participants: resolvedParticipants,
         tags: Array.isArray(tags) ? tags.map((t) => sanitizeText(t, 40)).filter(Boolean).slice(0, 10) : [],
@@ -221,8 +239,9 @@ const createMeeting = asyncHandler(async (req, res) => {
     }
   }
 
-  await meeting.populate('organizer', 'displayName email role');
-  await meeting.populate('participants.user', 'displayName email role');
+  await meeting.populate('admin', 'displayName email role avatarUrl');
+  await meeting.populate('organizer', 'displayName email role avatarUrl');
+  await meeting.populate('participants.user', 'displayName email role avatarUrl');
 
   await notifyMeetingUsers({
     meeting,
@@ -248,6 +267,10 @@ const createMeeting = asyncHandler(async (req, res) => {
     success: true,
     meeting: {
       ...meetingObj,
+      myRole: MEETING_ROLES.ADMIN,
+      myRoleLabel: 'Admin',
+      permissions: getMeetingPermissions(MEETING_ROLES.ADMIN),
+      groupedParticipants: groupMeetingParticipants(meetingObj),
       participantCount: computeParticipantCount(meetingObj),
     },
   });
@@ -256,6 +279,7 @@ const createMeeting = asyncHandler(async (req, res) => {
 // GET /api/meetings/:id
 const getMeetingById = asyncHandler(async (req, res) => {
   const meeting = await Meeting.findById(req.params.id)
+    .populate('admin', 'displayName email role jobTitle avatarUrl')
     .populate('organizer', 'displayName email role jobTitle avatarUrl')
     .populate('participants.user', 'displayName email role jobTitle avatarUrl')
     .populate('recording')
@@ -268,9 +292,11 @@ const getMeetingById = asyncHandler(async (req, res) => {
     .lean();
 
   if (!meeting) throw new ApiError(404, 'Meeting not found.');
-  if (!userCanAccessMeeting(req.user, meeting)) {
+  const myRole = getEffectiveMeetingRole(req.user, meeting);
+  if (!myRole) {
     throw new ApiError(403, 'You do not have access to this meeting.');
   }
+  const permissions = getMeetingPermissions(myRole);
 
   // Safely backfill a readable Meeting ID if an older record does not have one yet
   if (!meeting.meetingCode) {
@@ -304,20 +330,30 @@ const getMeetingById = asyncHandler(async (req, res) => {
       actionItems,
       commentCount,
       participantCount: computeParticipantCount(meeting),
-      canManage: userCanManageMeeting(req.user, meeting),
+      groupedParticipants: groupMeetingParticipants(meeting),
+      myRole,
+      myRoleLabel: getMeetingRoleLabel(myRole),
+      permissions,
+      canManage: permissions.canManageRecording,
+      canManageParticipants: permissions.canManageParticipants,
+      canEditMeeting: permissions.canEditMeeting,
+      canDeleteMeeting: permissions.canDeleteMeeting,
+      canArchiveMeeting: permissions.canArchiveMeeting,
+      canDeleteRecording: permissions.canDeleteRecording,
+      canTransferOwnership: permissions.canTransferOwnership,
     },
   });
 });
 
-// PUT /api/meetings/:id
+// PUT /api/meetings/:id - Meeting Admin only
 const updateMeeting = asyncHandler(async (req, res) => {
   const meeting = await Meeting.findById(req.params.id);
   if (!meeting) throw new ApiError(404, 'Meeting not found.');
-  if (!userCanManageMeeting(req.user, meeting)) {
-    throw new ApiError(403, 'Only the meeting organizer or an admin can edit this meeting.');
+  if (!userIsMeetingAdmin(req.user, meeting)) {
+    throw new ApiError(403, 'Only the meeting Admin can edit meeting details or settings.', 'MEETING_ADMIN_REQUIRED');
   }
 
-  const { title, description, scheduledAt, participants, tags, status } = req.body || {};
+  const { title, description, scheduledAt, tags, status } = req.body || {};
   if (title !== undefined) {
     const cleanTitle = sanitizeText(title, 180);
     if (!cleanTitle) throw new ApiError(400, 'Meeting title cannot be empty.');
@@ -325,9 +361,7 @@ const updateMeeting = asyncHandler(async (req, res) => {
   }
   if (description !== undefined) meeting.description = sanitizeText(description, 2500);
   if (scheduledAt !== undefined) meeting.scheduledAt = new Date(scheduledAt);
-  if (participants !== undefined) {
-    meeting.participants = await resolveParticipants(participants, meeting.organizer);
-  }
+  // Participants and Admin ownership must go through dedicated validated endpoints
   if (Array.isArray(tags)) {
     meeting.tags = tags.map((t) => sanitizeText(t, 40)).filter(Boolean).slice(0, 10);
   }
@@ -336,8 +370,9 @@ const updateMeeting = asyncHandler(async (req, res) => {
   }
 
   await meeting.save();
-  await meeting.populate('organizer', 'displayName email role');
-  await meeting.populate('participants.user', 'displayName email role');
+  await meeting.populate('admin', 'displayName email role avatarUrl');
+  await meeting.populate('organizer', 'displayName email role avatarUrl');
+  await meeting.populate('participants.user', 'displayName email role avatarUrl');
 
   await notifyMeetingUsers({
     meeting,
@@ -360,12 +395,45 @@ const updateMeeting = asyncHandler(async (req, res) => {
   res.json({ success: true, meeting });
 });
 
-// DELETE /api/meetings/:id
+// POST /api/meetings/:id/archive - Archive or unarchive meeting (Meeting Admin only)
+const archiveMeeting = asyncHandler(async (req, res) => {
+  const meeting = await Meeting.findById(req.params.id);
+  if (!meeting) throw new ApiError(404, 'Meeting not found.');
+  if (!userIsMeetingAdmin(req.user, meeting)) {
+    throw new ApiError(403, 'Only the meeting Admin can archive or end this meeting.', 'MEETING_ADMIN_REQUIRED');
+  }
+
+  const archived = req.body?.archived !== false;
+  meeting.isArchived = archived;
+  meeting.archivedAt = archived ? new Date() : null;
+  if (archived && !meeting.endedAt) {
+    meeting.endedAt = new Date();
+  }
+  await meeting.save();
+
+  await logActivity({
+    userId: req.user._id,
+    action: archived ? 'meeting.archived' : 'meeting.unarchived',
+    entityType: 'meeting',
+    entityId: meeting._id,
+    meetingId: meeting._id,
+    ipAddress: req.ip,
+  });
+
+  res.json({
+    success: true,
+    message: archived ? 'Meeting archived.' : 'Meeting restored from archive.',
+    isArchived: meeting.isArchived,
+    archivedAt: meeting.archivedAt,
+  });
+});
+
+// DELETE /api/meetings/:id - Meeting Admin only
 const deleteMeeting = asyncHandler(async (req, res) => {
   const meeting = await Meeting.findById(req.params.id);
   if (!meeting) throw new ApiError(404, 'Meeting not found.');
-  if (!userCanManageMeeting(req.user, meeting)) {
-    throw new ApiError(403, 'Only the meeting organizer or an admin can delete this meeting.');
+  if (!userIsMeetingAdmin(req.user, meeting)) {
+    throw new ApiError(403, 'Only the meeting Admin can delete this meeting.', 'MEETING_ADMIN_REQUIRED');
   }
 
   const recording = await Recording.findOne({ meeting: meeting._id });
@@ -593,10 +661,54 @@ const startProcessing = asyncHandler(async (req, res) => {
   });
 });
 
+// DELETE /api/meetings/:id/recording - Meeting Admin only
+const deleteRecording = asyncHandler(async (req, res) => {
+  const meeting = await Meeting.findById(req.params.id);
+  if (!meeting) throw new ApiError(404, 'Meeting not found.');
+  if (!userIsMeetingAdmin(req.user, meeting)) {
+    throw new ApiError(403, 'Only the meeting Admin can delete recordings.', 'MEETING_ADMIN_REQUIRED');
+  }
+  if (['queued', 'transcribing', 'analyzing'].includes(meeting.status)) {
+    throw new ApiError(409, 'Cannot delete the recording while processing is in progress.', 'PROCESSING_IN_PROGRESS');
+  }
+
+  const recording = await Recording.findOne({ meeting: meeting._id });
+  if (!recording) {
+    throw new ApiError(404, 'No recording found for this meeting.');
+  }
+
+  if (recording.cloudinaryPublicId) {
+    await deleteMediaFromCloudinary(recording.cloudinaryPublicId);
+  }
+  await Recording.deleteOne({ _id: recording._id });
+
+  meeting.recording = null;
+  meeting.durationSeconds = 0;
+  meeting.waveformPeaks = [];
+  if (['uploaded', 'failed'].includes(meeting.status)) {
+    meeting.status = 'scheduled';
+  }
+  meeting.processingProgress = 0;
+  meeting.processingMessage = '';
+  meeting.processingError = '';
+  await meeting.save();
+
+  await logActivity({
+    userId: req.user._id,
+    action: 'recording.deleted',
+    entityType: 'recording',
+    entityId: recording._id,
+    meetingId: meeting._id,
+    ipAddress: req.ip,
+  });
+
+  res.json({ success: true, message: 'Recording deleted successfully.' });
+});
+
 // GET /api/meetings/:id/status
 const getProcessingStatus = asyncHandler(async (req, res) => {
   const meeting = await Meeting.findById(req.params.id)
-    .select('status processingProgress processingMessage processingError retryCount lastProcessedAt organizer participants')
+    .select('status processingProgress processingMessage processingError retryCount lastProcessedAt admin organizer participants')
     .lean();
   if (!meeting) throw new ApiError(404, 'Meeting not found.');
   if (!userCanAccessMeeting(req.user, meeting)) {
@@ -660,17 +772,28 @@ const emailMeetingSummary = asyncHandler(async (req, res) => {
   res.json({ success: true, message: `Summary emailed to ${result.recipients.length} recipient(s).`, recipients: result.recipients });
 });
 
-// POST /api/meetings/:id/participants - Add an existing registered user directly
+// POST /api/meetings/:id/participants - Add an existing registered user directly (Meeting Admin only)
 const addParticipant = asyncHandler(async (req, res) => {
-  const meeting = await Meeting.findById(req.params.id).populate('organizer', 'displayName email role');
+  const meeting = await Meeting.findById(req.params.id).populate('organizer', 'displayName email role avatarUrl');
   if (!meeting) throw new ApiError(404, 'Meeting not found.');
-  if (!userCanManageMeeting(req.user, meeting)) {
-    throw new ApiError(403, 'Only the meeting organizer or an admin can add participants.');
+  if (!userIsMeetingAdmin(req.user, meeting)) {
+    throw new ApiError(403, 'Only the meeting Admin can add participants.', 'MEETING_ADMIN_REQUIRED');
   }
 
   const { userId, email, role } = req.body || {};
   if (!userId && (!email || !String(email).trim())) {
     throw new ApiError(400, 'Select a registered user (userId or email) to add as a participant.');
+  }
+
+  if (role === MEETING_ROLES.ADMIN) {
+    throw new ApiError(
+      400,
+      'You cannot assign the Admin role through participant management. Use ownership transfer instead.',
+      'CANNOT_ASSIGN_ADMIN'
+    );
+  }
+  if (role !== undefined && role !== '' && !['organizer', 'member', 'participant', 'viewer'].includes(role)) {
+    throw new ApiError(400, 'Invalid meeting role. Choose either Organizer or Team Member (Employee).', 'INVALID_MEETING_ROLE');
   }
 
   let targetUser = null;
@@ -690,26 +813,27 @@ const addParticipant = asyncHandler(async (req, res) => {
     );
   }
 
-  const orgId = meeting.organizer?._id ? String(meeting.organizer._id) : String(meeting.organizer);
-  if (String(targetUser._id) === orgId) {
-    throw new ApiError(400, 'The meeting organizer is already part of this meeting.', 'ORGANIZER_ALREADY_IN_MEETING');
+  const adminId = getMeetingAdminId(meeting);
+  if (String(targetUser._id) === adminId) {
+    throw new ApiError(400, 'The meeting Admin is already part of this meeting.', 'ADMIN_ALREADY_IN_MEETING');
   }
 
   const targetEmail = (targetUser.email || '').toLowerCase();
   const alreadyExists = (meeting.participants || []).some((p) => {
-    const pId = p.user?._id ? String(p.user._id) : p.user ? String(p.user) : '';
+    const pId = getDocId(p.user);
     return (pId && pId === String(targetUser._id)) || (p.email && p.email.toLowerCase() === targetEmail);
   });
   if (alreadyExists) {
     throw new ApiError(409, `${targetUser.displayName} is already a participant in this meeting.`, 'DUPLICATE_PARTICIPANT');
   }
 
-  const safeRole = role === 'viewer' ? 'viewer' : 'participant';
+  const safeRole = normalizeMeetingParticipantRole(role);
   meeting.participants.push({
     user: targetUser._id,
     email: targetEmail,
     name: targetUser.displayName,
     role: safeRole,
+    assignedBy: req.user._id,
     inviteStatus: 'added',
     addedAt: new Date(),
   });
@@ -725,7 +849,7 @@ const addParticipant = asyncHandler(async (req, res) => {
     },
     type: 'meeting_updated',
     title: 'Added to meeting',
-    message: `${req.user.displayName} added you to "${meeting.title}" (${meeting.meetingCode || 'Briefly'}).`,
+    message: `${req.user.displayName} added you to "${meeting.title}" (${meeting.meetingCode || 'Briefly'}) as ${getMeetingRoleLabel(safeRole)}.`,
     link: `/meetings/${meeting._id}`,
   });
 
@@ -741,25 +865,109 @@ const addParticipant = asyncHandler(async (req, res) => {
 
   res.status(201).json({
     success: true,
-    message: `${targetUser.displayName} added to this meeting.`,
+    message: `${targetUser.displayName} added to this meeting as ${getMeetingRoleLabel(safeRole)}.`,
     participants: meeting.participants,
+    groupedParticipants: groupMeetingParticipants(meeting),
     participantCount: computeParticipantCount(meeting),
   });
 });
 
-// DELETE /api/meetings/:id/participants/:participantId - Remove a participant by user ID or email
-const removeParticipant = asyncHandler(async (req, res) => {
-  const meeting = await Meeting.findById(req.params.id).populate('organizer', 'displayName email role');
+// PATCH /api/meetings/:id/participants/:participantId/role - Change role between Organizer and Team Member (Meeting Admin only)
+const updateParticipantRole = asyncHandler(async (req, res) => {
+  const meeting = await Meeting.findById(req.params.id).populate('organizer', 'displayName email role avatarUrl');
   if (!meeting) throw new ApiError(404, 'Meeting not found.');
-  if (!userCanManageMeeting(req.user, meeting)) {
-    throw new ApiError(403, 'Only the meeting organizer or an admin can remove participants.');
+  if (!userIsMeetingAdmin(req.user, meeting)) {
+    throw new ApiError(403, 'Only the meeting Admin can change participant roles.', 'MEETING_ADMIN_REQUIRED');
+  }
+
+  const { role } = req.body || {};
+  if (role === MEETING_ROLES.ADMIN) {
+    throw new ApiError(
+      400,
+      'You cannot assign the Admin role through participant management. Use ownership transfer instead.',
+      'CANNOT_ASSIGN_ADMIN'
+    );
+  }
+  if (!['organizer', 'member'].includes(role)) {
+    throw new ApiError(400, 'Role must be either "organizer" or "member".', 'INVALID_MEETING_ROLE');
   }
 
   const target = decodeURIComponent(String(req.params.participantId || '')).trim();
   const targetLower = target.toLowerCase();
+  const adminId = getMeetingAdminId(meeting);
+  if (target === adminId) {
+    throw new ApiError(400, 'Cannot modify the meeting Admin role directly. Use ownership transfer instead.', 'CANNOT_MODIFY_ADMIN_ROLE');
+  }
+
+  const participant = (meeting.participants || []).find((p) => {
+    const pId = getDocId(p.user);
+    const pEmail = (p.email || '').toLowerCase();
+    return (pId && pId === target) || (pEmail && pEmail === targetLower);
+  });
+
+  if (!participant) {
+    throw new ApiError(404, 'Participant not found in this meeting.', 'PARTICIPANT_NOT_FOUND');
+  }
+
+  participant.role = role;
+  participant.assignedBy = req.user._id;
+  await meeting.save();
+  await meeting.populate('participants.user', 'displayName email role jobTitle avatarUrl');
+
+  if (participant.user) {
+    await notifyMeetingUsers({
+      meeting: {
+        _id: meeting._id,
+        organizer: null,
+        participants: [{ user: participant.user }],
+      },
+      type: 'meeting_updated',
+      title: 'Meeting role updated',
+      message: `Your role in "${meeting.title}" was updated to ${getMeetingRoleLabel(role)}.`,
+      link: `/meetings/${meeting._id}`,
+    });
+  }
+
+  await logActivity({
+    userId: req.user._id,
+    action: 'participant.role_updated',
+    entityType: 'meeting',
+    entityId: meeting._id,
+    meetingId: meeting._id,
+    details: { participantUserId: getDocId(participant.user), role },
+    ipAddress: req.ip,
+  });
+
+  res.json({
+    success: true,
+    message: `Participant role updated to ${getMeetingRoleLabel(role)}.`,
+    participants: meeting.participants,
+    groupedParticipants: groupMeetingParticipants(meeting),
+    participantCount: computeParticipantCount(meeting),
+  });
+});
+
+// DELETE /api/meetings/:id/participants/:participantId - Remove a participant (Meeting Admin only)
+const removeParticipant = asyncHandler(async (req, res) => {
+  const meeting = await Meeting.findById(req.params.id).populate('organizer', 'displayName email role avatarUrl');
+  if (!meeting) throw new ApiError(404, 'Meeting not found.');
+  if (!userIsMeetingAdmin(req.user, meeting)) {
+    throw new ApiError(403, 'Only the meeting Admin can remove participants.', 'MEETING_ADMIN_REQUIRED');
+  }
+
+  const target = decodeURIComponent(String(req.params.participantId || '')).trim();
+  const targetLower = target.toLowerCase();
+  const adminId = getMeetingAdminId(meeting);
+  if (target === adminId) {
+    throw new ApiError(
+      400,
+      'Cannot remove the only meeting Admin. Transfer ownership to another participant first.',
+      'CANNOT_REMOVE_ONLY_ADMIN'
+    );
+  }
 
   const existingIndex = (meeting.participants || []).findIndex((p) => {
-    const pId = p.user?._id ? String(p.user._id) : p.user ? String(p.user) : '';
+    const pId = getDocId(p.user);
     const pEmail = (p.email || '').toLowerCase();
     return (pId && pId === target) || (pEmail && pEmail === targetLower);
   });
@@ -800,7 +1008,103 @@ const removeParticipant = asyncHandler(async (req, res) => {
     success: true,
     message: 'Participant removed from meeting.',
     participants: meeting.participants,
+    groupedParticipants: groupMeetingParticipants(meeting),
     participantCount: computeParticipantCount(meeting),
+  });
+});
+
+// POST /api/meetings/:id/transfer-ownership - Explicit Admin ownership transfer (Meeting Admin only)
+const transferMeetingOwnership = asyncHandler(async (req, res) => {
+  const meeting = await Meeting.findById(req.params.id).populate('organizer', 'displayName email role avatarUrl');
+  if (!meeting) throw new ApiError(404, 'Meeting not found.');
+  if (!userIsMeetingAdmin(req.user, meeting)) {
+    throw new ApiError(403, 'Only the current meeting Admin can transfer ownership.', 'MEETING_ADMIN_REQUIRED');
+  }
+
+  const { newAdminUserId } = req.body || {};
+  if (!newAdminUserId) {
+    throw new ApiError(400, 'Please select a new meeting Admin user.');
+  }
+
+  const currentAdminId = getMeetingAdminId(meeting);
+  if (String(newAdminUserId) === currentAdminId) {
+    throw new ApiError(400, 'This user is already the Admin of this meeting.', 'ALREADY_ADMIN');
+  }
+
+  const targetUser = await User.findOne({ _id: newAdminUserId, isActive: true })
+    .select('_id displayName email role jobTitle avatarUrl')
+    .lean();
+  if (!targetUser) {
+    throw new ApiError(404, 'Target user not found or account is inactive.', 'USER_NOT_FOUND');
+  }
+
+  const previousAdminUser = await User.findById(currentAdminId)
+    .select('_id displayName email role jobTitle avatarUrl')
+    .lean();
+
+  // Remove new Admin from participants list so there is zero duplication
+  meeting.participants = (meeting.participants || []).filter((p) => {
+    const pId = getDocId(p.user);
+    const pEmail = (p.email || '').toLowerCase();
+    return pId !== String(targetUser._id) && pEmail !== (targetUser.email || '').toLowerCase();
+  });
+
+  // Assign new Admin (keep legacy organizer field aligned with meeting Admin)
+  meeting.admin = targetUser._id;
+  meeting.organizer = targetUser._id;
+
+  // Keep the previous Admin in the meeting as an Organizer so ownership transfer is safe and reversible
+  if (previousAdminUser && String(previousAdminUser._id) !== String(targetUser._id)) {
+    meeting.participants.push({
+      user: previousAdminUser._id,
+      email: (previousAdminUser.email || '').toLowerCase(),
+      name: previousAdminUser.displayName,
+      role: MEETING_ROLES.ORGANIZER,
+      assignedBy: targetUser._id,
+      inviteStatus: 'added',
+      addedAt: new Date(),
+    });
+  }
+
+  await meeting.save();
+  await meeting.populate('admin', 'displayName email role jobTitle avatarUrl');
+  await meeting.populate('organizer', 'displayName email role jobTitle avatarUrl');
+  await meeting.populate('participants.user', 'displayName email role jobTitle avatarUrl');
+
+  await notifyMeetingUsers({
+    meeting: {
+      _id: meeting._id,
+      organizer: null,
+      participants: [{ user: targetUser._id }],
+    },
+    type: 'meeting_updated',
+    title: 'Meeting ownership transferred',
+    message: `${req.user.displayName} transferred Admin ownership of "${meeting.title}" to you.`,
+    link: `/meetings/${meeting._id}`,
+  });
+
+  await logActivity({
+    userId: req.user._id,
+    action: 'meeting.ownership_transferred',
+    entityType: 'meeting',
+    entityId: meeting._id,
+    meetingId: meeting._id,
+    details: { previousAdminId: currentAdminId, newAdminId: String(targetUser._id) },
+    ipAddress: req.ip,
+  });
+
+  const newMyRole = getEffectiveMeetingRole(req.user, meeting);
+  res.json({
+    success: true,
+    message: `Meeting ownership transferred to ${targetUser.displayName}.`,
+    admin: meeting.admin,
+    organizer: meeting.organizer,
+    participants: meeting.participants,
+    groupedParticipants: groupMeetingParticipants(meeting),
+    participantCount: computeParticipantCount(meeting),
+    myRole: newMyRole,
+    myRoleLabel: getMeetingRoleLabel(newMyRole),
+    permissions: getMeetingPermissions(newMyRole),
   });
 });
 
@@ -809,10 +1113,14 @@ module.exports = {
   createMeeting,
   getMeetingById,
   updateMeeting,
+  archiveMeeting,
   deleteMeeting,
   addParticipant,
+  updateParticipantRole,
   removeParticipant,
+  transferMeetingOwnership,
   uploadRecording,
+  deleteRecording,
   startProcessing,
   getProcessingStatus,
   emailMeetingSummary,

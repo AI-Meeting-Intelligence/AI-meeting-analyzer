@@ -11,7 +11,7 @@ const { logActivity } = require('../services/activityService');
 
 // GET /api/meetings/:id/transcript
 const getTranscript = asyncHandler(async (req, res) => {
-  const meeting = await Meeting.findById(req.params.id).select('organizer participants').lean();
+  const meeting = await Meeting.findById(req.params.id).select('admin organizer participants').lean();
   if (!meeting) throw new ApiError(404, 'Meeting not found.');
   if (!userCanAccessMeeting(req.user, meeting)) throw new ApiError(403, 'Access denied.');
 
@@ -248,7 +248,7 @@ const reanalyzeMeeting = asyncHandler(async (req, res) => {
 
 // GET /api/meetings/:id/summary
 const getSummary = asyncHandler(async (req, res) => {
-  const meeting = await Meeting.findById(req.params.id).select('organizer participants').lean();
+  const meeting = await Meeting.findById(req.params.id).select('admin organizer participants').lean();
   if (!meeting) throw new ApiError(404, 'Meeting not found.');
   if (!userCanAccessMeeting(req.user, meeting)) throw new ApiError(403, 'Access denied.');
 
@@ -258,7 +258,7 @@ const getSummary = asyncHandler(async (req, res) => {
 
 // GET /api/meetings/:id/chat
 const getChatHistory = asyncHandler(async (req, res) => {
-  const meeting = await Meeting.findById(req.params.id).select('organizer participants').lean();
+  const meeting = await Meeting.findById(req.params.id).select('admin organizer participants').lean();
   if (!meeting) throw new ApiError(404, 'Meeting not found.');
   if (!userCanAccessMeeting(req.user, meeting)) throw new ApiError(403, 'Access denied.');
 
@@ -272,7 +272,7 @@ const getChatHistory = asyncHandler(async (req, res) => {
 
 // POST /api/meetings/:id/chat
 const askMeetingChat = asyncHandler(async (req, res) => {
-  const meeting = await Meeting.findById(req.params.id).select('title organizer participants').lean();
+  const meeting = await Meeting.findById(req.params.id).select('title admin organizer participants').lean();
   if (!meeting) throw new ApiError(404, 'Meeting not found.');
   if (!userCanAccessMeeting(req.user, meeting)) {
     throw new ApiError(403, 'You are not authorized to chat about this meeting.');
@@ -328,7 +328,7 @@ const askMeetingChat = asyncHandler(async (req, res) => {
 
 // DELETE /api/meetings/:id/chat
 const clearChatHistory = asyncHandler(async (req, res) => {
-  const meeting = await Meeting.findById(req.params.id).select('organizer participants').lean();
+  const meeting = await Meeting.findById(req.params.id).select('admin organizer participants').lean();
   if (!meeting) throw new ApiError(404, 'Meeting not found.');
   if (!userCanAccessMeeting(req.user, meeting)) throw new ApiError(403, 'Access denied.');
 

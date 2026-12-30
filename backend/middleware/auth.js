@@ -34,28 +34,89 @@ async function verifyAuth(req, res, next) {
     }
 
     let user = await User.findOne({ firebaseUid: decoded.uid });
+    req.isNewUser = false;
 
     if (!user) {
-      const email = (decoded.email || '').toLowerCase();
+      const email = (decoded.email || '').toLowerCase().trim();
       if (!email) {
         return next(new ApiError(400, 'Authenticated account is missing an email address.', 'AUTH_NO_EMAIL'));
       }
 
-      // First registered user OR configured ADMIN_EMAILS automatically becomes Admin
-      const userCount = await User.countDocuments();
-      const isBootstrapAdmin = userCount === 0 || env.adminEmails.includes(email);
+      // Prevent duplicate user records when an account with the same email already exists
+      const existingByEmail = await User.findOne({ email });
+      if (existingByEmail) {
+        if (!existingByEmail.isActive) {
+          return next(new ApiError(403, 'Your account has been deactivated. Contact an administrator.', 'ACCOUNT_DISABLED'));
+        }
+        if (!decoded.email_verified) {
+          return next(
+            new ApiError(
+              409,
+              'An account with this email already exists. Please verify your email or sign in with your existing method.',
+              'AUTH_EMAIL_CONFLICT'
+            )
+          );
+        }
 
-      user = await User.create({
-        firebaseUid: decoded.uid,
-        email,
-        displayName: decoded.name || email.split('@')[0],
-        avatarUrl: decoded.picture || '',
-        role: isBootstrapAdmin ? 'admin' : 'organizer',
-        lastLoginAt: new Date(),
-      });
+        // Link verified Firebase UID while preserving existing role and permissions
+        existingByEmail.firebaseUid = decoded.uid;
+        if (!existingByEmail.avatarUrl && decoded.picture) {
+          existingByEmail.avatarUrl = decoded.picture;
+        }
+        if (decoded.name && existingByEmail.displayName === existingByEmail.email.split('@')[0]) {
+          existingByEmail.displayName = decoded.name;
+        }
+        existingByEmail.lastLoginAt = new Date();
+        await existingByEmail.save({ validateBeforeSave: false });
+        user = existingByEmail;
+      } else {
+        // First registered user OR configured ADMIN_EMAILS automatically becomes Admin
+        const userCount = await User.countDocuments();
+        const isBootstrapAdmin = userCount === 0 || env.adminEmails.includes(email);
+
+        try {
+          user = await User.create({
+            firebaseUid: decoded.uid,
+            email,
+            displayName: decoded.name || email.split('@')[0],
+            avatarUrl: decoded.picture || '',
+            role: isBootstrapAdmin ? 'admin' : 'organizer',
+            lastLoginAt: new Date(),
+          });
+          req.isNewUser = true;
+        } catch (createErr) {
+          // Recover cleanly from concurrent first-login race conditions (MongoDB E11000)
+          if (createErr?.code === 11000) {
+            user = (await User.findOne({ firebaseUid: decoded.uid })) || (await User.findOne({ email }));
+            if (!user) throw createErr;
+            if (!user.isActive) {
+              return next(new ApiError(403, 'Your account has been deactivated. Contact an administrator.', 'ACCOUNT_DISABLED'));
+            }
+            if (user.firebaseUid !== decoded.uid) {
+              if (!decoded.email_verified) {
+                return next(
+                  new ApiError(
+                    409,
+                    'An account with this email already exists. Please verify your email or sign in with your existing method.',
+                    'AUTH_EMAIL_CONFLICT'
+                  )
+                );
+              }
+              user.firebaseUid = decoded.uid;
+              user.lastLoginAt = new Date();
+              await user.save({ validateBeforeSave: false });
+            }
+          } else {
+            throw createErr;
+          }
+        }
+      }
     } else {
       if (!user.isActive) {
         return next(new ApiError(403, 'Your account has been deactivated. Contact an administrator.', 'ACCOUNT_DISABLED'));
+      }
+      if (!user.avatarUrl && decoded.picture) {
+        user.avatarUrl = decoded.picture;
       }
       user.lastLoginAt = new Date();
       await user.save({ validateBeforeSave: false });

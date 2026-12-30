@@ -26,12 +26,17 @@ const syncUser = asyncHandler(async (req, res) => {
     action: 'auth.login',
     entityType: 'auth',
     entityId: user._id,
+    details: {
+      provider: req.firebaseUser?.firebase?.sign_in_provider || 'password',
+      isNewUser: Boolean(req.isNewUser),
+    },
     ipAddress: req.ip,
   });
 
   res.json({
     success: true,
     user,
+    isNewUser: Boolean(req.isNewUser),
     emailVerified: Boolean(req.firebaseUser?.email_verified),
   });
 });

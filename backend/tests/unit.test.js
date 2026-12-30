@@ -38,14 +38,21 @@ describe('Core Helpers', () => {
 
   test('meeting authorization honors admin, organizer, participant, and rejects outsiders', () => {
     const meeting = {
+      admin: 'org1',
       organizer: 'org1',
-      participants: [{ user: 'part1', email: 'part@example.com' }],
+      participants: [
+        { user: 'part1', email: 'part@example.com', role: 'member' },
+        { user: null, email: 'invitee@example.com', role: 'member' },
+      ],
     };
 
     expect(userCanAccessMeeting({ _id: 'adm1', role: 'admin', email: 'a@x.com' }, meeting)).toBe(true);
     expect(userCanAccessMeeting({ _id: 'org1', role: 'organizer', email: 'o@x.com' }, meeting)).toBe(true);
     expect(userCanAccessMeeting({ _id: 'part1', role: 'member', email: 'p@x.com' }, meeting)).toBe(true);
-    expect(userCanAccessMeeting({ _id: 'other', role: 'member', email: 'part@example.com' }, meeting)).toBe(true);
+    // Bound participant user ID cannot be accessed by a different user ID sharing the same email
+    expect(userCanAccessMeeting({ _id: 'other', role: 'member', email: 'part@example.com' }, meeting)).toBe(false);
+    // Unbound legacy email-only participant entry can still match by email
+    expect(userCanAccessMeeting({ _id: 'legacy', role: 'member', email: 'invitee@example.com' }, meeting)).toBe(true);
     expect(userCanAccessMeeting({ _id: 'stranger', role: 'member', email: 's@x.com' }, meeting)).toBe(false);
 
     expect(userCanManageMeeting({ _id: 'adm1', role: 'admin' }, meeting)).toBe(true);

@@ -14,22 +14,57 @@ function generateMeetingCode() {
   return `BRF-${chars.slice(0, 4)}-${chars.slice(4, 8)}`;
 }
 
+const MEETING_ROLES = Object.freeze({
+  ADMIN: 'admin',
+  ORGANIZER: 'organizer',
+  MEMBER: 'member',
+});
+
+function getDocId(ref) {
+  if (!ref) return '';
+  if (typeof ref === 'object' && ref._id) return String(ref._id);
+  return String(ref);
+}
+
+function getMeetingAdminId(meeting) {
+  if (!meeting) return '';
+  return getDocId(meeting.admin) || getDocId(meeting.organizer);
+}
+
+function getMeetingAdminRef(meeting) {
+  if (!meeting) return null;
+  return meeting.admin || meeting.organizer || null;
+}
+
+function normalizeMeetingParticipantRole(role) {
+  if (role === 'organizer') return MEETING_ROLES.ORGANIZER;
+  return MEETING_ROLES.MEMBER;
+}
+
+function getMeetingRoleLabel(role) {
+  if (role === MEETING_ROLES.ADMIN) return 'Admin';
+  if (role === MEETING_ROLES.ORGANIZER) return 'Organizer';
+  if (role === MEETING_ROLES.MEMBER || role === 'participant' || role === 'viewer') return 'Employee';
+  return null;
+}
+
 function computeParticipantCount(meeting) {
   if (!meeting) return 0;
-  const orgId = meeting.organizer && meeting.organizer._id ? String(meeting.organizer._id) : meeting.organizer ? String(meeting.organizer) : '';
-  const orgEmail = meeting.organizer && meeting.organizer.email ? meeting.organizer.email.toLowerCase() : '';
+  const adminRef = getMeetingAdminRef(meeting);
+  const adminId = getDocId(adminRef);
+  const adminEmail = adminRef && typeof adminRef === 'object' && adminRef.email ? adminRef.email.toLowerCase() : '';
   const seen = new Set();
-  if (orgId) seen.add(`id:${orgId}`);
-  else if (orgEmail) seen.add(`email:${orgEmail}`);
+  if (adminId) seen.add(`id:${adminId}`);
+  else if (adminEmail) seen.add(`email:${adminEmail}`);
 
   for (const p of meeting.participants || []) {
-    const pId = p.user && p.user._id ? String(p.user._id) : p.user ? String(p.user) : '';
-    const pEmail = (p.email || (p.user && p.user.email) || '').toLowerCase();
+    const pId = getDocId(p.user);
+    const pEmail = (p.email || (p.user && typeof p.user === 'object' && p.user.email) || '').toLowerCase();
     if (pId) {
-      if (orgId && pId === orgId) continue;
+      if (adminId && pId === adminId) continue;
       seen.add(`id:${pId}`);
     } else if (pEmail) {
-      if (orgEmail && pEmail === orgEmail) continue;
+      if (adminEmail && pEmail === adminEmail) continue;
       seen.add(`email:${pEmail}`);
     }
   }
@@ -149,7 +184,7 @@ function normalizeEmailList(input) {
           user: item.user || null,
           email: isValidEmail(item.email) ? item.email.trim().toLowerCase() : '',
           name: sanitizeText(item.name || '', 120),
-          role: ['organizer', 'participant', 'viewer'].includes(item.role) ? item.role : 'participant',
+          role: normalizeMeetingParticipantRole(item.role),
         };
       }
       return null;
@@ -157,24 +192,158 @@ function normalizeEmailList(input) {
     .filter(Boolean);
 }
 
-function userCanAccessMeeting(user, meeting) {
-  if (!user || !meeting) return false;
-  if (user.role === 'admin') return true;
+function getMeetingMemberEntry(user, meeting) {
+  if (!user || !meeting) return null;
   const userId = String(user._id);
-  const orgId = meeting.organizer && meeting.organizer._id ? String(meeting.organizer._id) : String(meeting.organizer);
-  if (orgId === userId) return true;
-  return (meeting.participants || []).some((p) => {
-    const pUserId = p.user && p.user._id ? String(p.user._id) : p.user ? String(p.user) : '';
-    return (pUserId && pUserId === userId) || (p.email && user.email && p.email.toLowerCase() === user.email.toLowerCase());
-  });
+  const userEmail = user.email ? user.email.toLowerCase() : '';
+  return (
+    (meeting.participants || []).find((p) => {
+      const pUserId = getDocId(p.user);
+      if (pUserId) return pUserId === userId;
+      return Boolean(userEmail && p.email && p.email.toLowerCase() === userEmail);
+    }) || null
+  );
+}
+
+/**
+ * Strict meeting-level role derived purely from MongoDB meeting ownership & participants.
+ * Never falls back to global User.role or email-based Admin inference.
+ */
+function getUserMeetingRole(user, meeting) {
+  if (!user || !meeting) return null;
+  const userId = String(user._id);
+  const adminId = getMeetingAdminId(meeting);
+  if (adminId && adminId === userId) return MEETING_ROLES.ADMIN;
+
+  const entry = getMeetingMemberEntry(user, meeting);
+  if (!entry) return null;
+  return normalizeMeetingParticipantRole(entry.role);
+}
+
+/**
+ * Effective meeting role honoring meeting-level assignment first, and allowing
+ * global workspace Admins oversight access for existing Admin Dashboard compatibility.
+ */
+function getEffectiveMeetingRole(user, meeting) {
+  if (!user || !meeting) return null;
+  const meetingRole = getUserMeetingRole(user, meeting);
+  if (meetingRole) return meetingRole;
+  if (user.role === 'admin') return MEETING_ROLES.ADMIN;
+  return null;
+}
+
+function getMeetingPermissions(role) {
+  const isAdmin = role === MEETING_ROLES.ADMIN;
+  const isOrganizer = role === MEETING_ROLES.ORGANIZER;
+  const isMember = role === MEETING_ROLES.MEMBER;
+  const hasAccess = isAdmin || isOrganizer || isMember;
+
+  return {
+    role: hasAccess ? role : null,
+    roleLabel: getMeetingRoleLabel(role),
+    canView: hasAccess,
+    canEditMeeting: isAdmin,
+    canDeleteMeeting: isAdmin,
+    canArchiveMeeting: isAdmin,
+    canManageParticipants: isAdmin,
+    canTransferOwnership: isAdmin,
+    canManageRecording: isAdmin || isOrganizer,
+    canDeleteRecording: isAdmin,
+    canProcessRecording: isAdmin || isOrganizer,
+    canEditTranscript: isAdmin || isOrganizer,
+    canReanalyze: isAdmin || isOrganizer,
+    canManageTasks: isAdmin || isOrganizer,
+    canCreateTasks: hasAccess,
+    canAskAi: hasAccess,
+    canComment: hasAccess,
+    canExport: hasAccess,
+  };
+}
+
+function groupMeetingParticipants(meeting) {
+  const adminRef = getMeetingAdminRef(meeting);
+  const adminId = getDocId(adminRef);
+  const adminObj =
+    adminRef && typeof adminRef === 'object'
+      ? {
+          userId: getDocId(adminRef),
+          displayName: adminRef.displayName || adminRef.name || adminRef.email || 'Admin',
+          email: adminRef.email || '',
+          avatarUrl: adminRef.avatarUrl || '',
+          jobTitle: adminRef.jobTitle || '',
+          role: MEETING_ROLES.ADMIN,
+          roleLabel: 'Admin',
+          isRegistered: true,
+        }
+      : adminId
+      ? {
+          userId: adminId,
+          displayName: 'Admin',
+          email: '',
+          avatarUrl: '',
+          jobTitle: '',
+          role: MEETING_ROLES.ADMIN,
+          roleLabel: 'Admin',
+          isRegistered: true,
+        }
+      : null;
+
+  const organizers = [];
+  const members = [];
+  const seen = new Set();
+  if (adminId) seen.add(`id:${adminId}`);
+  if (adminObj?.email) seen.add(`email:${adminObj.email.toLowerCase()}`);
+
+  for (const p of meeting?.participants || []) {
+    const pUser = p.user && typeof p.user === 'object' ? p.user : null;
+    const pId = getDocId(p.user);
+    const pEmail = (pUser?.email || p.email || '').toLowerCase();
+    if (pId && seen.has(`id:${pId}`)) continue;
+    if (!pId && pEmail && seen.has(`email:${pEmail}`)) continue;
+
+    if (pId) seen.add(`id:${pId}`);
+    if (pEmail) seen.add(`email:${pEmail}`);
+
+    const normalizedRole = normalizeMeetingParticipantRole(p.role);
+    const formatted = {
+      userId: pId || null,
+      displayName: pUser?.displayName || p.name || pEmail || 'Employee',
+      email: pEmail,
+      avatarUrl: pUser?.avatarUrl || '',
+      jobTitle: pUser?.jobTitle || '',
+      role: normalizedRole,
+      roleLabel: getMeetingRoleLabel(normalizedRole),
+      inviteStatus: p.inviteStatus || (pId ? 'added' : 'pending_email'),
+      addedAt: p.addedAt || null,
+      isRegistered: Boolean(pId),
+    };
+
+    if (normalizedRole === MEETING_ROLES.ORGANIZER) {
+      organizers.push(formatted);
+    } else {
+      members.push(formatted);
+    }
+  }
+
+  return {
+    admin: adminObj,
+    organizers,
+    members,
+    totalCount: (adminObj ? 1 : 0) + organizers.length + members.length,
+  };
+}
+
+function userCanAccessMeeting(user, meeting) {
+  return Boolean(getEffectiveMeetingRole(user, meeting));
 }
 
 function userCanManageMeeting(user, meeting) {
-  if (!user || !meeting) return false;
-  if (user.role === 'admin') return true;
-  const userId = String(user._id);
-  const orgId = meeting.organizer && meeting.organizer._id ? String(meeting.organizer._id) : String(meeting.organizer);
-  return orgId === userId;
+  const role = getEffectiveMeetingRole(user, meeting);
+  return role === MEETING_ROLES.ADMIN || role === MEETING_ROLES.ORGANIZER;
+}
+
+function userIsMeetingAdmin(user, meeting) {
+  return getEffectiveMeetingRole(user, meeting) === MEETING_ROLES.ADMIN;
 }
 
 module.exports = {
@@ -190,8 +359,20 @@ module.exports = {
   safeUnlink,
   safeRmDir,
   normalizeEmailList,
+  MEETING_ROLES,
+  getDocId,
+  getMeetingAdminId,
+  getMeetingAdminRef,
+  normalizeMeetingParticipantRole,
+  getMeetingRoleLabel,
+  getMeetingMemberEntry,
+  getUserMeetingRole,
+  getEffectiveMeetingRole,
+  getMeetingPermissions,
+  groupMeetingParticipants,
   userCanAccessMeeting,
   userCanManageMeeting,
+  userIsMeetingAdmin,
   generateMeetingCode,
   computeParticipantCount,
   SPEAKER_COLORS,

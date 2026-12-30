@@ -1,7 +1,16 @@
 const ActionItem = require('../models/ActionItem');
 const Meeting = require('../models/Meeting');
 const User = require('../models/User');
-const { ApiError, asyncHandler, parsePagination, escapeRegex, sanitizeText, userCanAccessMeeting, userCanManageMeeting } = require('../utils/helpers');
+const {
+  ApiError,
+  asyncHandler,
+  parsePagination,
+  escapeRegex,
+  sanitizeText,
+  getEffectiveMeetingRole,
+  userCanAccessMeeting,
+  userCanManageMeeting,
+} = require('../utils/helpers');
 const { createNotification, notifyTaskAssigned } = require('../services/notificationService');
 const { sendDeadlineReminderEmail } = require('../services/emailService');
 const { logActivity } = require('../services/activityService');
@@ -10,6 +19,7 @@ async function getAccessibleMeetingIds(user) {
   if (user.role === 'admin') return null; // unrestricted
   const meetings = await Meeting.find({
     $or: [
+      { admin: user._id },
       { organizer: user._id },
       { 'participants.user': user._id },
       { 'participants.email': user.email.toLowerCase() },
@@ -37,7 +47,7 @@ const listTasks = asyncHandler(async (req, res) => {
   }
 
   if (meetingId) {
-    const meeting = await Meeting.findById(meetingId).select('organizer participants').lean();
+    const meeting = await Meeting.findById(meetingId).select('admin organizer participants').lean();
     if (!meeting) throw new ApiError(404, 'Meeting not found.');
     if (!userCanAccessMeeting(req.user, meeting)) throw new ApiError(403, 'Access denied.');
     filter.meeting = meetingId;
@@ -101,17 +111,20 @@ const createTask = asyncHandler(async (req, res) => {
   if (!cleanTitle) throw new ApiError(400, 'Task title is required.');
 
   let meeting = null;
+  let meetingRole = null;
   if (meetingId) {
-    meeting = await Meeting.findById(meetingId).select('title organizer participants').lean();
+    meeting = await Meeting.findById(meetingId).select('title admin organizer participants').lean();
     if (!meeting) throw new ApiError(404, 'Meeting not found.');
-    if (!userCanAccessMeeting(req.user, meeting)) {
+    meetingRole = getEffectiveMeetingRole(req.user, meeting);
+    if (!meetingRole) {
       throw new ApiError(403, 'You do not have access to this meeting.');
     }
   }
 
   let assigneeUser = null;
   if (assigneeId) {
-    if (req.user.role === 'member' && String(assigneeId) !== String(req.user._id)) {
+    const isRestrictedMember = meeting ? meetingRole === 'member' : req.user.role === 'member';
+    if (isRestrictedMember && String(assigneeId) !== String(req.user._id)) {
       throw new ApiError(403, 'Team Members can only assign tasks to themselves.');
     }
     assigneeUser = await User.findById(assigneeId).select('displayName email emailNotifications').lean();
@@ -158,7 +171,7 @@ const updateTask = asyncHandler(async (req, res) => {
 
   let meeting = null;
   if (task.meeting) {
-    meeting = await Meeting.findById(task.meeting).select('title organizer participants').lean();
+    meeting = await Meeting.findById(task.meeting).select('title admin organizer participants').lean();
   }
 
   const isAssignee = task.assignee && String(task.assignee) === String(req.user._id);
@@ -251,7 +264,7 @@ const deleteTask = asyncHandler(async (req, res) => {
 
   let meeting = null;
   if (task.meeting) {
-    meeting = await Meeting.findById(task.meeting).select('organizer').lean();
+    meeting = await Meeting.findById(task.meeting).select('admin organizer participants').lean();
   }
   const canDelete =
     req.user.role === 'admin' ||
@@ -270,7 +283,7 @@ const deleteTask = asyncHandler(async (req, res) => {
 const sendTaskReminder = asyncHandler(async (req, res) => {
   const task = await ActionItem.findById(req.params.id)
     .populate('assignee', 'displayName email')
-    .populate('meeting', 'title organizer participants');
+    .populate('meeting', 'title admin organizer participants');
   if (!task) throw new ApiError(404, 'Task not found.');
 
   if (task.meeting) {

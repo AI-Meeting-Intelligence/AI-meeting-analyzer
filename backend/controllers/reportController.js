@@ -18,6 +18,7 @@ function safeFilename(title, ext) {
 // GET /api/reports/:meetingId/pdf?includeTranscript=true
 const exportPdf = asyncHandler(async (req, res) => {
   const meeting = await Meeting.findById(req.params.meetingId)
+    .populate('admin', 'displayName email')
     .populate('organizer', 'displayName email')
     .populate('participants.user', 'displayName email')
     .lean();
@@ -52,6 +53,7 @@ const exportPdf = asyncHandler(async (req, res) => {
 // GET /api/reports/:meetingId/docx?includeTranscript=true
 const exportDocx = asyncHandler(async (req, res) => {
   const meeting = await Meeting.findById(req.params.meetingId)
+    .populate('admin', 'displayName email')
     .populate('organizer', 'displayName email')
     .populate('participants.user', 'displayName email')
     .lean();

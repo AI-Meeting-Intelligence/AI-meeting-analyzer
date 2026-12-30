@@ -21,6 +21,7 @@ async function createNotification({ recipient, type = 'system', title, message, 
 
 async function notifyMeetingUsers({ meeting, excludeUserId = null, type, title, message, link = '' }) {
   const recipientIds = new Set();
+  if (meeting.admin) recipientIds.add(String(meeting.admin._id || meeting.admin));
   if (meeting.organizer) recipientIds.add(String(meeting.organizer._id || meeting.organizer));
   for (const p of meeting.participants || []) {
     if (p.user) recipientIds.add(String(p.user._id || p.user));

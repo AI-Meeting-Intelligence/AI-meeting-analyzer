@@ -244,7 +244,7 @@ describe('Participant Management & Meeting ID Search', () => {
     expect(meetingDoc.participants[0]).toMatchObject({
       user: PARTICIPANT_USER._id,
       email: PARTICIPANT_USER.email,
-      role: 'participant',
+      role: 'member',
       inviteStatus: 'added',
     });
     expect(notifyMeetingUsers).toHaveBeenCalledWith(
@@ -288,7 +288,7 @@ describe('Participant Management & Meeting ID Search', () => {
       .set('Authorization', 'Bearer valid-org')
       .send({ userId: ORG_USER._id });
     expect(selfRes.status).toBe(400);
-    expect(selfRes.body.code).toBe('ORGANIZER_ALREADY_IN_MEETING');
+    expect(selfRes.body.code).toBe('ADMIN_ALREADY_IN_MEETING');
   });
 
   test('rejects unregistered user cleanly when SMTP email invitations are postponed (404)', async () => {

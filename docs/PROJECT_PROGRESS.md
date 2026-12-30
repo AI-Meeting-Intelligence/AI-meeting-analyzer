@@ -14,9 +14,11 @@
 - **Git / GitHub:** Not used (per project instructions)
 - **Backend dependencies:** Installed (`641` packages)
 - **Frontend dependencies:** Installed (`220` packages)
-- **Frontend Production Build:** **PASS** (`vite build` — 2,100 modules transformed, 0 errors, `dist/` generated)
-- **Backend Automated Tests (Jest + Supertest, mocked external services):** Updated in `tests/` (see section below; run `npm --prefix backend test`)
-  - `tests/unit.test.js` — Helpers, meeting RBAC access checks, Speech diarization word grouping, Gemini JSON validation (no invented assignees/deadlines), PDF & DOCX binary buffer generation
+- **Frontend Production Build:** **PASS** (`vite build` — 2,103 modules transformed, 0 errors, `dist/` generated)
+- **Backend Automated Tests (Jest + Supertest, mocked external services):** **PASS** (7/7 suites, 76/76 tests; run `npm --prefix backend test`)
+  - `tests/meeting-roles.test.js` — Meeting creator auto-Admin, adding Organizers & Team Members without mutating global roles, blocking Admin assignment via participant UI, duplicate prevention, role changes, immediate revocation on removal, Organizer recording/processing rights vs. participant/delete/archive restrictions, Team Member Ask AI + own-task status update vs. upload/transcript/settings denial, ownership transfer, multi-meeting different roles, and idempotent `backfillMeetingRoles`
+  - `tests/google-auth.test.js` — Google signup/login sync via verified Firebase ID token, first-user admin bootstrap, frontend role-escalation rejection, duplicate prevention (existing UID, verified email linking, `E11000` race recovery), unverified email conflict (409), deactivated user block (403), missing/invalid token (401), missing email (400), password provider regression check
+  - `tests/unit.test.js` — Helpers, strict user-ID meeting RBAC access checks, Speech diarization word grouping, Gemini JSON validation (no invented assignees/deadlines), PDF & DOCX binary buffer generation
   - `tests/api.test.js` — Health endpoint, non-sensitive `/api/system/status`, 404 handler, missing/invalid Firebase token (401), role authorization (403 for member creating meeting & organizer accessing admin), upload file type validation (400)
   - `tests/initial-implementation.test.js` — Multi-format FFmpeg extraction (`.wav`, `.mp3`, `.m4a`, `.ogg`, `.flac`, `.webm`, `.mp4`), silent video rejection, 125s chunk splitting with cumulative offsets, Gemini diarization guardrails (`Speaker N` only), in-process job runner, in-app notifications
   - `tests/recording-reupload.test.js` — Failed-upload → replace recording (MP3/WAV/M4A) flow, pre-upload audio validation, safe Cloudinary cleanup after DB upsert, blocking blind retry on audio-less recordings, active-job 409 guard
@@ -28,8 +30,8 @@
 
 | # | Feature | Code Status | Live Verification Status |
 |---|---------|-------------|--------------------------|
-| 1 | User Authentication (Firebase: register, login, email verification, password reset) | Implemented | Admin SDK live `listUsers(1)` PASS; browser auth pending `frontend/.env` |
-| 2 | Role-Based Access Control (Admin, Organizer, Member) | Implemented & Unit/API Tested | Verified with mocked tokens (including participant/outsider ACL & task reminder guard) |
+| 1 | User Authentication (Firebase: register, login, Google OAuth popup, email verification, password reset) | Implemented & Mock/Build Tested | Admin SDK live `listUsers(1)` PASS; Jest `google-auth.test.js` (10/10) PASS; Vite build PASS; live browser Google popup test pending |
+| 2 | Role-Based Access Control (Global + Meeting-level: Admin, Organizer, Team Member / Employee) | Implemented & Unit/API Tested | Jest `meeting-roles.test.js` (10/10), `unit.test.js` (10/10), `meeting-id-participants.test.js` PASS; Vite build PASS; live MongoDB backfill script ready (`scripts/backfillMeetingRoles.js`) |
 | 3 | User Profile Management & Activity | Implemented | Pending MongoDB Atlas live CRUD test |
 | 4 | Meeting Creation, Readable Meeting ID (`BRF-XXXX-XXXX`) & Management | Implemented & Mock Tested | Unique ID, copy button, search by ID, lazy backfill & `scripts/backfillMeetingCodes.js` |
 | 4b | Participant Management (Search, Add, Remove, Dedupe, Roles) | Implemented & Mock Tested | Registered users added directly; external SMTP invites postponed cleanly |
@@ -60,10 +62,11 @@
 ## 3. Created Modules
 
 ### Database Models (`backend/models/`)
-- `User.js`, `Meeting.js` (includes unique `meetingCode` + participant `inviteStatus`/`addedAt`), `Recording.js`, `Transcript.js` (defaults to `gemini` + diarization metadata), `Summary.js`, `ActionItem.js`, `Comment.js`, `Notification.js` (includes `task_updated`), `ActivityLog.js`, `ChatConversation.js`
+- `User.js`, `Meeting.js` (includes unique `meetingCode`, meeting-level `admin` ref, `archivedAt`/`endedAt`, participant `role` supporting `organizer`/`member` plus legacy `participant`/`viewer`, `assignedBy`, `inviteStatus`, `addedAt`), `Recording.js`, `Transcript.js` (defaults to `gemini` + diarization metadata), `Summary.js`, `ActionItem.js`, `Comment.js`, `Notification.js` (includes `task_updated`), `ActivityLog.js`, `ChatConversation.js`
 
 ### Utility Scripts (`backend/scripts/`)
 - `backfillMeetingCodes.js` — Idempotent script to assign readable `BRF-XXXX-XXXX` Meeting IDs to existing meetings missing one
+- `backfillMeetingRoles.js` — Idempotent script to backfill `meeting.admin` from `meeting.organizer` (never by email) and normalize legacy participant roles (`participant`/`viewer` → `member`)
 
 ### Backend Services (`backend/services/`)
 - `cloudinaryService.js`, `mediaService.js` (FFmpeg/ffprobe + waveform peaks + chunking), `speechService.js` (Google Cloud Speech-to-Text `v1p1beta1` diarization), `geminiService.js` (official `@google/genai` SDK), `queueService.js` (BullMQ + Redis with in-process fallback), `pipelineService.js`, `emailService.js`, `notificationService.js`, `reportService.js` (PDFKit + DOCX), `activityService.js`
@@ -83,6 +86,25 @@ See **`docs/SETUP_GUIDE.md`** for beginner step-by-step instructions to fill in:
 
 ## 5. Known Notes & Recommendations
 
+- **Meeting-Level Roles & Permissions (2026-12-29):**
+  - Added meeting-level `admin`, `archivedAt`, `endedAt`, and participant `assignedBy` + `member`/`organizer` roles (keeping legacy `participant`/`viewer` readable for compatibility) in `backend/models/Meeting.js`.
+  - Added single-source-of-truth helpers in `backend/utils/helpers.js` (`getUserMeetingRole`, `getEffectiveMeetingRole`, `getMeetingPermissions`, `groupMeetingParticipants`, `userIsMeetingAdmin`) and middleware `backend/middleware/meetingAuth.js`.
+  - Removed global `requireRole` from meeting-scoped `/:id/*` routes in `backend/routes/meetingRoutes.js` so meeting-level roles fetched from MongoDB govern every operation without mutating global `User.role`.
+  - Added endpoints: `PATCH /api/meetings/:id/participants/:participantId/role`, `POST /api/meetings/:id/transfer-ownership`, `POST /api/meetings/:id/archive`, `DELETE /api/meetings/:id/recording`.
+  - Added safe idempotent backfill script `backend/scripts/backfillMeetingRoles.js`.
+  - Added dedicated grouped `ParticipantsSection.jsx` tab in `MeetingDetailsPage.jsx` (Admin, Organizers, Team Members with name, email, role, avatar/initials, total count, and Admin-only management + ownership transfer modal).
+  - Updated `AppLayout.jsx`, `AuthContext.jsx`, `formatters.js`, `MeetingsPage.jsx`, `NewMeetingPage.jsx`, `ParticipantsModal.jsx`, `OverviewTab.jsx`, `TranscriptTab.jsx`, `CommentsTab.jsx`, and `AdminDashboardPage.jsx` for context-aware role labels (`Admin`, `Organizer`, `Employee` / neutral `Workspace User`).
+  - Verification: **7/7 Jest suites (76/76 tests) PASS** across the full suite + `unit.test.js` re-run; Vite production build **PASS** (`2,103` modules, 0 errors); Node role-label check **PASS**.
+  - Live action reminder: Run `node backend/scripts/backfillMeetingRoles.js` once against your live MongoDB Atlas database when ready to backfill existing meetings safely.
+- **Google Authentication (2026-12-29):**
+  - Added reusable `frontend/src/components/common/GoogleAuthButton.jsx` (official 4-color Google G SVG logo, `"Continue with Google"` text, loading spinner, disabled state) and `AuthDivider` (`"OR"`).
+  - Integrated into both `LoginPage.jsx` and `RegisterPage.jsx` using existing Firebase config (`frontend/src/firebase/config.js`), `GoogleAuthProvider` (`prompt: 'select_account'`), and `signInWithPopup` in `AuthContext.jsx`.
+  - Updated `AuthContext.jsx` to suppress duplicate `onAuthStateChanged` `/api/auth/sync` calls during explicit `login`, `register`, and `loginWithGoogle` actions.
+  - Updated `LoginPage.jsx`, `RegisterPage.jsx`, and `PublicOnlyRoute` in `App.jsx` to redirect authenticated users to `/dashboard` (still honoring `location.state?.from?.pathname` when present).
+  - Expanded `getFirebaseAuthError` in `frontend/src/utils/formatters.js` for popup cancellation (`auth/popup-closed-by-user`, `auth/cancelled-popup-request`), blocked popups (`auth/popup-blocked`), unauthorized domains (`auth/unauthorized-domain`), disabled provider (`auth/operation-not-allowed`), account conflicts (`auth/account-exists-with-different-credential`), storage errors (`auth/web-storage-unsupported`), internal errors (`auth/internal-error`), and network failures (`auth/network-request-failed`).
+  - Hardened `backend/middleware/auth.js` and `backend/controllers/authController.js`: verified Firebase ID tokens only, never trusts frontend-provided `role`/`isActive`/`email`/`avatarUrl`, links matching `email` only when `decoded.email_verified === true` while preserving existing `role` and `isActive`, recovers from concurrent `E11000` race conditions without duplicate records, and logs `provider` + `isNewUser`.
+  - Verification results: Jest backend suite **6/6 suites, 66/66 tests PASS** (`tests/google-auth.test.js`: 10/10 PASS); Vite production build **PASS** (`2,102` modules, 0 errors); `getFirebaseAuthError` Node check **PASS** (all 8 tested error codes).
+  - **Live testing reminder:** Ensure **Google** is enabled under Firebase Console → Authentication → Sign-in method and your dev/prod domains (e.g., `localhost`) are listed under Authentication → Settings → Authorized domains, then run a live browser test for real Google popup login, signup, popup cancellation, and MongoDB Atlas persistence.
 - Backend logs `[SETUP NEEDED]` for any unconfigured external service instead of crashing or returning fake AI data.
 - `multer` 1.x emits an npm deprecation notice on install; works properly with existing file validation. Upgrading to Multer 2.x can be done in a future maintenance pass.
 - `recharts` 2.x works properly with React 18 and Vite 6.

@@ -9,6 +9,7 @@ const getAnalyticsOverview = asyncHandler(async (req, res) => {
   const meetingMatch = { isArchived: false };
   if (req.user.role !== 'admin') {
     meetingMatch.$or = [
+      { admin: req.user._id },
       { organizer: req.user._id },
       { 'participants.user': req.user._id },
       { 'participants.email': req.user.email.toLowerCase() },

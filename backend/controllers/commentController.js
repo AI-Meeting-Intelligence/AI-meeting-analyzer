@@ -1,11 +1,19 @@
 const Comment = require('../models/Comment');
 const Meeting = require('../models/Meeting');
-const { ApiError, asyncHandler, sanitizeText, userCanAccessMeeting } = require('../utils/helpers');
+const {
+  ApiError,
+  asyncHandler,
+  sanitizeText,
+  getEffectiveMeetingRole,
+  getMeetingAdminId,
+  userCanAccessMeeting,
+  userIsMeetingAdmin,
+} = require('../utils/helpers');
 const { createNotification, notifyMeetingUsers } = require('../services/notificationService');
 
 // GET /api/meetings/:id/comments
 const listComments = asyncHandler(async (req, res) => {
-  const meeting = await Meeting.findById(req.params.id).select('organizer participants').lean();
+  const meeting = await Meeting.findById(req.params.id).select('admin organizer participants').lean();
   if (!meeting) throw new ApiError(404, 'Meeting not found.');
   if (!userCanAccessMeeting(req.user, meeting)) throw new ApiError(403, 'Access denied.');
 
@@ -19,7 +27,7 @@ const listComments = asyncHandler(async (req, res) => {
 
 // POST /api/meetings/:id/comments
 const addComment = asyncHandler(async (req, res) => {
-  const meeting = await Meeting.findById(req.params.id).select('title organizer participants').lean();
+  const meeting = await Meeting.findById(req.params.id).select('title admin organizer participants').lean();
   if (!meeting) throw new ApiError(404, 'Meeting not found.');
   if (!userCanAccessMeeting(req.user, meeting)) throw new ApiError(403, 'Access denied.');
 
@@ -92,11 +100,12 @@ const deleteComment = asyncHandler(async (req, res) => {
   const comment = await Comment.findById(req.params.commentId);
   if (!comment || comment.isDeleted) throw new ApiError(404, 'Comment not found.');
 
-  const meeting = await Meeting.findById(comment.meeting).select('organizer').lean();
-  const canDelete =
-    String(comment.author) === String(req.user._id) ||
-    req.user.role === 'admin' ||
-    (meeting && String(meeting.organizer) === String(req.user._id));
+  const meeting = await Meeting.findById(comment.meeting).select('admin organizer participants').lean();
+  const isAuthor = String(comment.author) === String(req.user._id);
+  const isMeetingAdmin = meeting && userIsMeetingAdmin(req.user, meeting);
+  const isMeetingOrganizer = meeting && getEffectiveMeetingRole(req.user, meeting) === 'organizer';
+  const authorIsMeetingAdmin = meeting && String(comment.author) === getMeetingAdminId(meeting);
+  const canDelete = isAuthor || req.user.role === 'admin' || isMeetingAdmin || (isMeetingOrganizer && !authorIsMeetingAdmin);
 
   if (!canDelete) {
     throw new ApiError(403, 'You do not have permission to delete this comment.');
