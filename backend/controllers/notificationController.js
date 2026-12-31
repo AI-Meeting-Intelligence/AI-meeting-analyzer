@@ -1,4 +1,5 @@
 const Notification = require('../models/Notification');
+const { emitNotificationChanged } = require('../services/socketService');
 const { ApiError, asyncHandler, parsePagination } = require('../utils/helpers');
 
 // GET /api/notifications
@@ -36,6 +37,7 @@ const markAsRead = asyncHandler(async (req, res) => {
   if (!notif) throw new ApiError(404, 'Notification not found.');
 
   const unreadCount = await Notification.countDocuments({ recipient: req.user._id, isRead: false });
+  emitNotificationChanged(req.user._id);
   res.json({ success: true, notification: notif, unreadCount });
 });
 
@@ -45,6 +47,7 @@ const markAllAsRead = asyncHandler(async (req, res) => {
     { recipient: req.user._id, isRead: false },
     { $set: { isRead: true, readAt: new Date() } }
   );
+  emitNotificationChanged(req.user._id);
   res.json({ success: true, unreadCount: 0 });
 });
 
@@ -53,6 +56,7 @@ const deleteNotification = asyncHandler(async (req, res) => {
   const deleted = await Notification.findOneAndDelete({ _id: req.params.id, recipient: req.user._id });
   if (!deleted) throw new ApiError(404, 'Notification not found.');
   const unreadCount = await Notification.countDocuments({ recipient: req.user._id, isRead: false });
+  emitNotificationChanged(req.user._id);
   res.json({ success: true, unreadCount });
 });
 

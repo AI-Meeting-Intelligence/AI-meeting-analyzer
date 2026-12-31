@@ -1,9 +1,11 @@
+const { createServer } = require('http');
 const { createApp } = require('./app');
 const { env, getServiceStatus } = require('./config/env');
 const { connectDB } = require('./config/db');
 const { initFirebaseAdmin } = require('./config/firebase');
 const { initQueue } = require('./services/queueService');
 const { processMeetingPipeline } = require('./services/pipelineService');
+const { initSocketServer } = require('./services/socketService');
 
 async function startServer() {
   const app = createApp();
@@ -19,7 +21,10 @@ async function startServer() {
 
   await initQueue(processMeetingPipeline);
 
-  const server = app.listen(env.port, () => {
+  const server = createServer(app);
+  const io = initSocketServer(server);
+
+  server.listen(env.port, () => {
     const statuses = getServiceStatus();
     console.log('');
     console.log('====================================================');
@@ -34,7 +39,8 @@ async function startServer() {
 
   const shutdown = () => {
     console.log('Shutting down Briefly API server gracefully...');
-    server.close(() => process.exit(0));
+    // Socket.IO closes its connections and the attached HTTP server.
+    io.close(() => process.exit(0));
   };
 
   process.on('SIGINT', shutdown);
