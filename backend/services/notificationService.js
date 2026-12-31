@@ -1,10 +1,11 @@
 const Notification = require('../models/Notification');
+const { emitNotificationChanged } = require('./socketService');
 const { isEmailConfigured, sendTaskAssignmentEmail } = require('./emailService');
 
 async function createNotification({ recipient, type = 'system', title, message, meeting = null, actionItem = null, link = '' }) {
   if (!recipient) return null;
   try {
-    return await Notification.create({
+    const notification = await Notification.create({
       recipient,
       type,
       title,
@@ -13,6 +14,8 @@ async function createNotification({ recipient, type = 'system', title, message, 
       actionItem,
       link,
     });
+    emitNotificationChanged(notification.recipient || recipient);
+    return notification;
   } catch (err) {
     console.warn('[Notification] Failed to create notification:', err.message);
     return null;
@@ -39,7 +42,11 @@ async function notifyMeetingUsers({ meeting, excludeUserId = null, type, title, 
 
   if (!docs.length) return [];
   try {
-    return await Notification.insertMany(docs);
+    const notifications = await Notification.insertMany(docs);
+    for (const notification of notifications) {
+      emitNotificationChanged(notification.recipient);
+    }
+    return notifications;
   } catch (err) {
     console.warn('[Notification] Bulk create failed:', err.message);
     return [];

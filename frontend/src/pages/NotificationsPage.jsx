@@ -8,7 +8,7 @@ import EmptyState from '../components/common/EmptyState';
 import { formatRelativeTime } from '../utils/formatters';
 
 export default function NotificationsPage() {
-  const { setUnreadNotifications } = useAuth();
+  const { setUnreadNotifications, notificationRevision } = useAuth();
   const toast = useToast();
   const [notifications, setNotifications] = useState([]);
   const [unreadCount, setUnreadCount] = useState(0);
@@ -31,7 +31,7 @@ export default function NotificationsPage() {
 
   useEffect(() => {
     load();
-  }, [load]);
+  }, [load, notificationRevision]);
 
   const markRead = async (id) => {
     try {

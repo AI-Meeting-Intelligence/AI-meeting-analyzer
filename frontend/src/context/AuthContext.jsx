@@ -14,6 +14,7 @@ import {
 } from 'firebase/auth';
 import { auth, isFirebaseConfigured } from '../firebase/config';
 import api, { getApiErrorMessage } from '../services/api';
+import { io } from 'socket.io-client';
 
 const AuthContext = createContext(null);
 
@@ -22,6 +23,7 @@ export function AuthProvider({ children }) {
   const [userProfile, setUserProfile] = useState(null);
   const [systemStatus, setSystemStatus] = useState(null);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
+  const [notificationRevision, setNotificationRevision] = useState(0);
   const [loading, setLoading] = useState(true);
   const [backendError, setBackendError] = useState('');
   const [activeMeetingRole, setActiveMeetingRole] = useState(null);
@@ -37,10 +39,13 @@ export function AuthProvider({ children }) {
   }, []);
 
   const refreshUnreadCount = useCallback(async () => {
-    if (!auth?.currentUser) return;
+    const uid = auth?.currentUser?.uid;
+    if (!uid) return;
     try {
       const { data } = await api.get('/notifications?limit=1');
-      setUnreadNotifications(data.unreadCount || 0);
+      if (auth?.currentUser?.uid === uid) {
+        setUnreadNotifications(data.unreadCount || 0);
+      }
     } catch {
       // Ignore quietly
     }
@@ -179,21 +184,67 @@ export function AuthProvider({ children }) {
     setUnreadNotifications(0);
   };
 
-  // Poll unread in-app notifications periodically while authenticated
+  // Use realtime events for notifications, and REST to load authoritative data.
+  const firebaseUid = firebaseUser?.uid;
+  const profileId = userProfile?._id;
   useEffect(() => {
-    if (!firebaseUser) return undefined;
-    const poll = () => {
-      if (document.visibilityState === 'visible') {
-        refreshUnreadCount();
+    if (!firebaseUid || !profileId) return undefined;
+
+    const socketOrigin = new URL(api.defaults.baseURL, window.location.origin).origin;
+    const socket = io(socketOrigin, {
+      autoConnect: false,
+      transports: ['websocket'],
+      auth: async (callback) => {
+        try {
+          const current = auth?.currentUser;
+          const token = current?.uid === firebaseUid ? await current.getIdToken() : null;
+          callback({ token });
+        } catch {
+          callback({ token: null });
+        }
+      },
+    });
+
+    let disposed = false;
+    const refresh = () => {
+      if (disposed || auth?.currentUser?.uid !== firebaseUid) return;
+      refreshUnreadCount();
+      setNotificationRevision((revision) => revision + 1);
+    };
+
+    // A reconnect also loads any notifications missed while offline.
+    socket.on('connect', refresh);
+    socket.on('notifications:changed', refresh);
+    socket.connect();
+
+    const fallback = () => {
+      if (disposed || document.visibilityState !== 'visible') return;
+      if (!socket.connected) {
+        refresh();
+        // Middleware rejection and server-side disconnect require a new connect.
+        if (!socket.active) socket.connect();
       }
     };
-    const interval = setInterval(poll, 30000);
-    document.addEventListener('visibilitychange', poll);
-    return () => {
-      clearInterval(interval);
-      document.removeEventListener('visibilitychange', poll);
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') {
+        refresh();
+        if (!socket.connected && !socket.active) socket.connect();
+      }
     };
-  }, [firebaseUser, refreshUnreadCount]);
+
+    // Preserve the existing REST polling as a fallback when sockets are offline.
+    const interval = setInterval(fallback, 30000);
+    document.addEventListener('visibilitychange', onVisible);
+
+    return () => {
+      disposed = true;
+      clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisible);
+      socket.off('connect', refresh);
+      socket.off('notifications:changed', refresh);
+      socket.disconnect();
+    };
+  }, [firebaseUid, profileId, refreshUnreadCount]);
 
   const value = {
     firebaseUser,
@@ -208,6 +259,7 @@ export function AuthProvider({ children }) {
     systemStatus,
     backendError,
     unreadNotifications,
+    notificationRevision,
     setUnreadNotifications,
     refreshUnreadCount,
     refreshProfile: () => syncWithBackend(),
